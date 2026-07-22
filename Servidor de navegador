@@ -1,0 +1,125 @@
+// ==========================================================
+// BÚSQUEDA DE IMÁGENES — caché local + rotación + fallback
+// Pégalo dentro de tu app.js (o impórtalo con require).
+// ==========================================================
+const fs = require('fs');
+const path = require('path');
+
+// --- Configuración: TODO va en variables de entorno, nunca aquí ---
+// En tu .env (Render → Environment):
+//   GOOGLE_CSE_KEY_1=...
+//   GOOGLE_CSE_KEY_2=...   (opcional, para rotar si la 1 agota cuota)
+//   GOOGLE_CSE_CX=...      (tu Search Engine ID de Google CSE)
+//   UNSPLASH_ACCESS_KEY=...
+//   PEXELS_API_KEY=...
+const GOOGLE_CSE_KEYS = [
+  process.env.GOOGLE_CSE_KEY_1,
+  process.env.GOOGLE_CSE_KEY_2,
+].filter(Boolean); // quita las que no estén configuradas
+
+const GOOGLE_CSE_CX = process.env.GOOGLE_CSE_CX;
+const UNSPLASH_ACCESS_KEY = process.env.UNSPLASH_ACCESS_KEY;
+const PEXELS_API_KEY = process.env.PEXELS_API_KEY;
+
+// --- Paso 1: caché local en disco (archivo JSON simple) ---
+const CACHE_FILE = path.join(__dirname, 'cache-imagenes.json');
+
+function cargarCache(){
+  try{
+    if (fs.existsSync(CACHE_FILE)) return JSON.parse(fs.readFileSync(CACHE_FILE, 'utf8'));
+  }catch(e){ console.warn('No se pudo leer el caché de imágenes:', e.message); }
+  return {};
+}
+
+function guardarEnCache(termino, urls){
+  const cache = cargarCache();
+  cache[termino.toLowerCase()] = { urls, guardado: new Date().toISOString() };
+  try{
+    fs.writeFileSync(CACHE_FILE, JSON.stringify(cache, null, 2));
+  }catch(e){ console.warn('No se pudo guardar el caché de imágenes:', e.message); }
+}
+
+// --- Paso 2: Google Custom Search, con rotación de keys ---
+async function buscarEnGoogle(termino){
+  for (const key of GOOGLE_CSE_KEYS){
+    try{
+      const url = `https://www.googleapis.com/customsearch/v1?key=${key}&cx=${GOOGLE_CSE_CX}&q=${encodeURIComponent(termino)}&searchType=image&safe=active`;
+      const res = await fetch(url);
+
+      if (res.status === 429){
+        console.warn('Key de Google agotó cuota, probando la siguiente…');
+        continue; // pasa a la siguiente key del array
+      }
+      if (!res.ok) { console.warn('Google CSE respondió', res.status); continue; }
+
+      const data = await res.json();
+      const urls = (data.items || []).map(item => item.link);
+      if (urls.length > 0) return { proveedor:'google', urls };
+    }catch(e){
+      console.warn('Error con una key de Google:', e.message);
+      continue;
+    }
+  }
+  return null; // ninguna key de Google funcionó
+}
+
+// --- Paso 3: respaldo — Unsplash y Pexels (ambas con API oficial y gratis) ---
+async function buscarEnUnsplash(termino){
+  if (!UNSPLASH_ACCESS_KEY) return null;
+  try{
+    const url = `https://api.unsplash.com/search/photos?query=${encodeURIComponent(termino)}&per_page=10`;
+    const res = await fetch(url, { headers: { Authorization: `Client-ID ${UNSPLASH_ACCESS_KEY}` } });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const urls = (data.results || []).map(r => r.urls.regular);
+    return urls.length ? { proveedor:'unsplash', urls } : null;
+  }catch(e){ return null; }
+}
+
+async function buscarEnPexels(termino){
+  if (!PEXELS_API_KEY) return null;
+  try{
+    const url = `https://api.pexels.com/v1/search?query=${encodeURIComponent(termino)}&per_page=10`;
+    const res = await fetch(url, { headers: { Authorization: PEXELS_API_KEY } });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const urls = (data.photos || []).map(p => p.src.large);
+    return urls.length ? { proveedor:'pexels', urls } : null;
+  }catch(e){ return null; }
+}
+
+// --- Función principal: orquesta los 5 pasos ---
+async function buscarImagenes(termino){
+  // Paso 1: caché local primero
+  const cache = cargarCache();
+  const enCache = cache[termino.toLowerCase()];
+  if (enCache){
+    return { exito:true, urls: enCache.urls, proveedor:'cache', guardado: enCache.guardado };
+  }
+
+  // Paso 2: Google con rotación de keys
+  let resultado = await buscarEnGoogle(termino);
+
+  // Paso 3: si Google falló por completo, respaldo
+  if (!resultado) resultado = await buscarEnUnsplash(termino);
+  if (!resultado) resultado = await buscarEnPexels(termino);
+
+  if (!resultado){
+    return { exito:false, error:'Todas las fuentes de imágenes fallaron o no tienen key configurada' };
+  }
+
+  // Paso 4: guardar en caché para la próxima vez
+  guardarEnCache(termino, resultado.urls);
+
+  return { exito:true, urls: resultado.urls, proveedor: resultado.proveedor };
+}
+
+// --- Paso 5: endpoint HTTP — agrega esta ruta donde tengas las demás en app.js ---
+// app.get('/api/buscar-imagenes', async (req, res) => {
+//   const termino = req.query.q;
+//   if (!termino) return res.status(400).json({ exito:false, error:'Falta el parámetro ?q=' });
+//   const resultado = await buscarImagenes(termino);
+//   res.json(resultado);
+// });
+
+module.exports = { buscarImagenes };
